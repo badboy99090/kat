@@ -1,0 +1,7 @@
+[Unit]
+Description=kat idle guard - renew leases, sleep an idle pod, guard the account
+
+[Service]
+Type=oneshot
+# Adjust to wherever you installed kat
+ExecStart=/usr/local/bin/kat idle

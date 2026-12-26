@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""kat — on-demand abliterated coder brain on RunPod.
+
+KAT-Coder-V2.5-Dev-35B-A3B abliterated (Q6_K, 27.2 GB) on a 48 GB GPU (A40 first), served by
+Ollama on the pod and reached through an SSH tunnel on 127.0.0.1:12434 (kat-tunnel.service).
+
+  kat up [--force]   wake: fresh pod on the saved model, serve it, open the tunnel
+  kat down           sleep: terminate the pod (GPU billing stops), model stays on the volume
+  kat status         asleep/awake, $/h, today's GPU minutes, lease, account burn
+  kat ssh [cmd]      shell on the pod  |  kat logs  |  kat doctor
+  kat tunnel         the SSH tunnel itself (kat-tunnel.service runs this)
+  kat idle           kat-idle.timer job, every 5 min: renew leases, sleep an idle pod, guard the account
+  kat fill           put the model + Ollama bundle on the volume (kat up does this by itself once)
+
+Why nothing is kept on the pod: Runpod wipes a pod's container disk when it stops
+(docs.runpod.io/pods/storage/types) and this pod has no volume disk, so a stopped pod kept
+nothing and every start re-downloaded 27 GB. The model now lives on a volume no pod owns and
+every wake builds a fresh pod from it.
+
+Money guards, all three holding at once:
+  idle    kat-idle.timer sleeps the pod after KAT_IDLE_MIN (15) min without a request.
+  lease   each pod carries a Runpod-side stopAt (KAT_LEASE_MIN, 30 min) that only a running
+          a live host renews, so a pod cannot outlive this machine by more than one lease.
+  budget  KAT_DAILY_MAX_MIN (240) GPU-minutes a day; kat up refuses past it unless --force.
+The same timer renews the lease of the other guarded pods on the account (ids read from the
+JSON files listed in KAT_GUARDED_FILES) and
+gives a pod nobody vouches for one 60 min lease plus a notice. Ids listed in kat_allow are left alone.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("KAT_STATE", str(HOME / ".config/runpod")))
+API = os.environ.get("KAT_API", "https://api.runpod.io").rstrip("/")
+POD_FILE = STATE / "kat_pod"
+STORE = STATE / "kat_state.json"
+VOL_FILE = STATE / "kat_volume"
+ALLOW_FILE = STATE / "kat_allow"
+LOG_FILE = STATE / "kat.log"
+LOCK_FILE = STATE / "kat.lock"
+GUARDED_FILES = [
+    name for name in os.environ.get(
+        "KAT_GUARDED_FILES",
+        "",
+    ).split(os.pathsep) if name
+]
+
+POD_NAME = "kat-coder-abliterated"
+IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
+MODEL = "kat-abliterated"
+GPU_ORDER = [g.strip() for g in os.environ.get(
+    "KAT_GPUS", "NVIDIA A40,NVIDIA L40S,NVIDIA L40,NVIDIA A100 80GB PCIe").split(",") if g.strip()]
+MAX_PRICE = float(os.environ.get("KAT_MAX_PRICE", "1.70"))
+IDLE_MIN = int(os.environ.get("KAT_IDLE_MIN", "15"))
+LEASE_MIN = int(os.environ.get("KAT_LEASE_MIN", "30"))
+OTHER_LEASE_MIN = int(os.environ.get("KAT_OTHER_LEASE_MIN", "45"))
+STRAY_LEASE_MIN = 60
+DAILY_MAX_MIN = int(os.environ.get("KAT_DAILY_MAX_MIN", "240"))
+BOOT_GRACE_MIN = 10
+LOCAL_PORT = int(os.environ.get("KAT_LOCAL_PORT", "12434"))
+VOL_PATH = os.environ.get("KAT_VOL", "/kat")
+VOL_NAME = "kat-model"
+TUNNEL_UNIT = "kat-tunnel.service"
+LIVE = ("RUNNING", "PROVISIONING", "STARTING")
+
+
+class KatError(Exception):
+    pass
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(moment: datetime | None = None) -> str:
+    return (moment or now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse(value: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def log(message: str) -> None:
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 256_000:
+            LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+        with LOG_FILE.open("a") as handle:
+            handle.write(f"{time.strftime('%F %T')} {message}\n")
+    except OSError:
+        pass
+
+
+def show(message: str) -> None:
+    for line in message.rstrip().splitlines() or [""]:
+        print(line, flush=True)
+
+
+NOISE = re.compile(r"^(\s|[#\-])*$|^\s*[\d.]+%\s*$|^\s*\d+M\s")
+
+
+def say(message: str) -> None:
+    for line in message.replace("\r", "\n").rstrip().splitlines():
+        line = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).rstrip()
+        if not NOISE.match(line):
+            print(line, flush=True)
+            log(line)
+
+
+def notify(message: str) -> None:
+    if os.environ.get("KAT_NOTIFY") == "0":
+        return
+    try:
+        subprocess.run(["notify-send", "-a", "kat", "kat", message], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def load() -> dict:
+    try:
+        return json.loads(STORE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(state: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STORE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(STORE)
+    POD_FILE.write_text(state.get("pod") or "")
+
+
+def hold(wait_seconds: int = int(os.environ.get("KAT_LOCK_WAIT", "900"))) -> object | None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    handle = LOCK_FILE.open("w")
+    deadline = time.time() + wait_seconds
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:
+            if time.time() >= deadline:
+                handle.close()
+                return None
+            time.sleep(2)
+
+
+def api(method: str, path: str, body: dict | None = None, timeout: int = 40) -> tuple[int, object]:
+    key = (STATE / "api_key").read_text().strip()
+    data = json.dumps(body).encode() if body is not None else None
+    trouble = "no answer"
+    for attempt in range(6):
+        request = urllib.request.Request(
+            API + path, data=data, method=method,
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                     "User-Agent": "kat/3"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode()
+                return response.status, (json.loads(raw) if raw.strip() else None)
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode()[:400]
+            if error.code == 429 or error.code >= 500:
+                trouble = f"{error.code} {detail}"
+                time.sleep(min(2 ** attempt, 20))
+                continue
+            raise KatError(f"{method} {path}: {error.code} {detail}") from None
+        except (urllib.error.URLError, OSError) as error:
+            trouble = str(error)
+            time.sleep(min(2 ** attempt, 20))
+    raise KatError(f"{method} {path}: {trouble}")
+
+
+def pods() -> list[dict]:
+    answer = api("GET", "/v2/pods")[1]
+    return (answer or {}).get("pods") or []
+
+
+def pod(pod_id: str) -> dict | None:
+    try:
+        return api("GET", f"/v2/pods/{pod_id}")[1]
+    except KatError as error:
+        if " 404 " in str(error):
+            return None
+        raise
+
+
+def stop_at(entry: dict) -> float | None:
+    return parse(entry.get("stopAt"))
+
+
+def lease(pod_id: str, minutes: int) -> None:
+    api("PATCH", f"/v2/pods/{pod_id}", {"stopAt": iso(now() + timedelta(minutes=minutes))})
+
+
+def renew(pod_id: str, minutes: int = LEASE_MIN) -> None:
+    try:
+        lease(pod_id, minutes)
+    except KatError as problem:
+        say(f"  lease on {pod_id} not renewed: {problem}")
+
+
+def terminate(pod_id: str) -> None:
+    try:
+        api("POST", f"/v2/pods/{pod_id}/action", {"action": "terminate"})
+    except KatError as error:
+        if " 404 " not in str(error):
+            raise
+
+
+def ssh_direct(entry: dict) -> dict | None:
+    return (entry.get("ssh") or {}).get("direct")
+
+
+def ssh_options(direct: dict) -> list[str]:
+    return [
+        *shlex.split(os.environ.get("KAT_SSH", "ssh")),
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=6",
+        "-p", str(direct["port"]),
+    ]
+
+
+def ssh_argv(direct: dict, remote: str) -> list[str]:
+    return [*ssh_options(direct), f"root@{direct['host']}", remote]
+
+
+def on_pod(entry: dict, remote: str, stdin: bytes | None = None, timeout: int = 120) -> str:
+    direct = ssh_direct(entry)
+    if not direct:
+        raise KatError("pod has no public SSH port yet")
+    result = subprocess.run(ssh_argv(direct, remote), input=stdin or b"", capture_output=True, timeout=timeout)
+    text = (result.stdout + result.stderr).decode(errors="replace")
+    if result.returncode != 0:
+        raise KatError(f"pod command failed ({result.returncode}): {remote}\n{text[-1500:]}")
+    return text
+
+
+def run_script(entry: dict, name: str, timeout: int) -> tuple[int, str]:
+    direct = ssh_direct(entry)
+    if not direct:
+        raise KatError("pod has no public SSH port yet")
+    result = subprocess.run(ssh_argv(direct, "bash -s"), input=(STATE / name).read_bytes(),
+                            capture_output=True, timeout=timeout)
+    return result.returncode, (result.stdout + result.stderr).decode(errors="replace")
+
+
+def probe(entry: dict) -> str | None:
+    try:
+        text = on_pod(entry, "curl -s -m 8 127.0.0.1:11434/api/ps", timeout=40)
+        models = json.loads(text).get("models") or [{}]
+        return str(models[0].get("expires_at") or "")
+    except (KatError, ValueError, IndexError, AttributeError, TypeError):
+        return None
+
+
+def systemctl(*args: str) -> int:
+    if os.environ.get("KAT_SYSTEMCTL"):
+        return subprocess.run([os.environ["KAT_SYSTEMCTL"], *args], capture_output=True, timeout=60).returncode
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, timeout=60).returncode
+
+
+def brain_up() -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{LOCAL_PORT}/v1/models", timeout=3) as response:
+            return MODEL in response.read().decode()
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def ensure_volume() -> dict:
+    if VOL_FILE.exists():
+        return json.loads(VOL_FILE.read_text())
+    if os.environ.get("KAT_STORE", "global") == "network":
+        dc = candidates({"kind": "any", "dc": None})[0][1]
+        volume = {"kind": "network", "dc": dc, "id": api(
+            "POST", "/v2/network-volumes", {"name": VOL_NAME, "size": 60, "dataCenterId": dc})[1]["id"]}
+    else:
+        known = [v["id"] for v in api("GET", "/v2/global-volumes")[1].get("globalVolumes") or []
+                 if v.get("name") == VOL_NAME]
+        if known:
+            volume = {"kind": "global", "id": known[0], "dc": None}
+        else:
+            try:
+                volume = {"kind": "global", "id": api(
+                    "POST", "/v2/global-volumes", {"name": VOL_NAME})[1]["id"], "dc": None}
+            except KatError as error:
+                if " 403 " not in str(error):
+                    raise
+                raise KatError(f"this API key may not create a global volume ({error}). Give the key the "
+                               "volumes:write scope, or set KAT_STORE=network for a data-center-pinned "
+                               "network volume (about $4 a month)") from None
+    VOL_FILE.write_text(json.dumps(volume))
+    say(f"  volume: {volume['kind']} {volume['id']}" + (f" in {volume['dc']}" if volume["dc"] else ""))
+    return volume
+
+
+def candidates(volume: dict) -> list[tuple[str, str]]:
+    rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    found = []
+    for gpu in api("GET", "/v2/catalog/gpus?include=AVAILABILITY&product=POD")[1].get("gpus") or []:
+        if gpu.get("id") not in GPU_ORDER or not gpu.get("secure"):
+            continue
+        if (gpu.get("price") or {}).get("secure", MAX_PRICE + 1) > MAX_PRICE:
+            continue
+        for dc in gpu.get("dataCenters") or []:
+            if dc.get("availability") in rank and (volume.get("kind") != "network" or dc["id"] == volume["dc"]):
+                found.append((GPU_ORDER.index(gpu["id"]), rank[dc["availability"]], gpu["id"], dc["id"]))
+    return [(gpu, dc) for _, _, gpu, dc in sorted(found)]
+
+
+def create_pod(volume: dict) -> dict:
+    options = candidates(volume)
+    if not options:
+        raise KatError(f"no {', '.join(GPU_ORDER)} at or under ${MAX_PRICE:.2f}/h has stock right now")
+    mount = {"volumeId": volume["id"], "path": VOL_PATH}
+    body: dict = {"name": POD_NAME, "image": IMAGE, "gpu": {"id": options[0][0], "count": 1}, "disk": 100,
+                  "ports": ["22/tcp"], "cloud": "SECURE", "startSsh": True,
+                  "stopAt": iso(now() + timedelta(minutes=LEASE_MIN)),
+                  "mounts": {"global" if volume["kind"] == "global" else "network": [mount]}}
+    pubkey = Path(os.environ.get("KAT_PUBKEY", HOME / ".ssh/id_ed25519.pub"))
+    if pubkey.exists():
+        body["env"] = {"PUBLIC_KEY": pubkey.read_text().strip()}
+    attempts = []
+    for gpu, dc in options:
+        body["gpu"]["id"] = gpu
+        body["dataCenterIds"] = [dc]
+        try:
+            status, created = api("POST", "/v2/pods", body, timeout=90)
+        except KatError as error:
+            if " 422 " in str(error):
+                raise
+            attempts.append(f"{gpu} @ {dc}: {error}")
+            continue
+        if status == 201 and created:
+            return created
+        attempts.append(f"{gpu} @ {dc}: HTTP {status}")
+    raise KatError("no pod placed\n  " + "\n  ".join(attempts))
+
+
+def wait_ssh(pod_id: str, seconds: int = 300) -> dict:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        entry = pod(pod_id)
+        if entry and entry.get("status") in ("ERROR", "EXITED", "TERMINATED"):
+            raise KatError(f"pod {pod_id} went {entry['status']} while starting")
+        if entry and entry.get("status") == "RUNNING" and ssh_direct(entry):
+            return entry
+        time.sleep(3)
+    raise KatError(f"pod {pod_id} gave no SSH after {seconds}s")
+
+
+def fill_on(entry: dict) -> None:
+    code, out = run_script(entry, "kat_fill.sh", 5400)
+    say(out.replace("\r", "\n").strip())
+    renew(entry["id"])
+    if "FILL_OK" not in out:
+        raise KatError(f"fill did not finish (exit {code})")
+
+
+def budget_refused(state: dict, force: bool) -> bool:
+    used = state.get("day") == time.strftime("%F") and state.get("day_min", 0) >= DAILY_MAX_MIN
+    if used and not force:
+        say(f"kat: refused — {state['day_min']:.0f} of {DAILY_MAX_MIN} GPU-min used today (kat up --force overrides)")
+    return used and not force
+
+
+def wake(force: bool = False) -> int:
+    started = time.time()
+    lock = hold()
+    if not lock:
+        say("kat: another wake or sleep is still running")
+        return 1
+    state = load()
+    if budget_refused(state, force):
+        return 1
+    mine = state.setdefault("mine", [])
+    current = [p for p in pods() if p.get("name") == POD_NAME and p["id"] in mine and p.get("status") in LIVE]
+    if current:
+        entry = current[0]
+        fresh = False
+        say(f"kat: already awake on {entry['id']}")
+        if state.get("pod") != entry["id"]:
+            state.update(pod=entry["id"], awake_since=parse(entry.get("startedAt")) or started, last_activity=started)
+    else:
+        volume = ensure_volume()
+        moment = time.time()
+        entry = create_pod(volume)
+        fresh = True
+        mine.append(entry["id"])
+        state.update(pod=entry["id"], awake_since=started, last_activity=started, exp=None)
+        save(state)
+        say(f"  pod placed in {time.time() - moment:.0f} s: {entry['id']} "
+            f"{(entry.get('gpu') or {}).get('id')} @ {entry.get('dataCenterId')} ${entry.get('cost')}/h")
+    try:
+        moment = time.time()
+        entry = wait_ssh(entry["id"])
+        renew(entry["id"])
+        say(f"  pod running with SSH: {time.time() - moment:.0f} s")
+        moment = time.time()
+        if not state.get("filled"):
+            say("  first wake on this volume: filling it once (Hugging Face download, never again) ...")
+            fill_on(entry)
+            state["filled"] = True
+        code, out = run_script(entry, "kat_serve.sh", 1800)
+        if "VOLUME_NOT_MOUNTED" in out:
+            raise KatError(f"the pod did not get the volume at {VOL_PATH}\n" + out[-600:])
+        if "MODEL_MISSING" in out:
+            say("  volume has no model: filling it ...")
+            fill_on(entry)
+            code, out = run_script(entry, "kat_serve.sh", 1800)
+        if "SERVE_OK" not in out:
+            raise KatError(f"serve did not finish (exit {code})\n" + out[-1500:])
+        say(out.strip())
+        say(f"  serve total: {time.time() - moment:.0f} s")
+        state["filled"] = True
+    except Exception:
+        if fresh or not state.get("exp"):
+            try:
+                release(state, "wake failed")
+            except KatError as problem:
+                say(f"  could not release {entry['id']}: {problem} — its lease stops it instead")
+        raise
+    systemctl("reset-failed", TUNNEL_UNIT)
+    systemctl("restart", TUNNEL_UNIT)
+    ready = brain_up()
+    for _ in range(0 if os.environ.get("KAT_TUNNEL_CHECK") == "0" else 20):
+        if ready:
+            break
+        time.sleep(2)
+        ready = brain_up()
+    state.update(last_activity=time.time(), exp=probe(entry))
+    save(state)
+    seconds = time.time() - started
+    gpu = (entry.get("gpu") or {}).get("id", "GPU")
+    say(f"kat: AWAKE in {seconds:.0f} s — {entry['id']} {gpu} @ {entry.get('dataCenterId')} "
+        f"${entry.get('cost')}/h, sleeps after {IDLE_MIN} min idle")
+    say(f"brain: {'UP' if ready else 'TUNNEL NOT UP (systemctl --user status ' + TUNNEL_UNIT + ')'} "
+        f"on http://127.0.0.1:{LOCAL_PORT}/v1")
+    notify(f"Kat awake in {seconds:.0f} s; sleeps after {IDLE_MIN} min idle.")
+    return 0 if ready or os.environ.get("KAT_TUNNEL_CHECK") == "0" else 1
+
+
+def release(state: dict, reason: str, ended: float | None = None) -> None:
+    ended = ended or time.time()
+    minutes = max(0.0, (ended - state.get("awake_since", ended)) / 60)
+    day = time.strftime("%F", time.localtime(ended))
+    if state.get("day") != day:
+        state.update(day=day, day_min=0.0)
+    state["day_min"] = round(state.get("day_min", 0.0) + minutes, 1)
+    if state.get("pod"):
+        terminate(state["pod"])
+    systemctl("stop", TUNNEL_UNIT)
+    state.update(pod="", exp=None, asleep_at=time.time(), last_sleep_reason=reason)
+    save(state)
+    say(f"kat: ASLEEP ({reason}) after {minutes:.0f} min awake, {state['day_min']:.0f} GPU-min today "
+        f"— model kept on the volume, nothing billed")
+    notify(f"Kat asleep after {reason}; model kept on the volume.")
+
+
+def guard_account(state: dict) -> None:
+    allow = set(ALLOW_FILE.read_text().split()) if ALLOW_FILE.exists() else set()
+    guarded = set()
+    for name in GUARDED_FILES:
+        try:
+            guarded.add(json.loads(Path(name).read_text())["id"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    moment = time.time()
+    strays = state.setdefault("strays", {})
+    for other in pods():
+        ident = other["id"]
+        if other.get("status") not in LIVE or ident == state.get("pod"):
+            continue
+        if ident in guarded:
+            if (stop_at(other) or 0) < moment + OTHER_LEASE_MIN * 30:
+                renew(ident, OTHER_LEASE_MIN)
+            strays.pop(ident, None)
+        elif ident in allow:
+            continue
+        elif (stop_at(other) or 0) <= moment:
+            renew(ident, STRAY_LEASE_MIN)
+            if ident not in strays:
+                strays[ident] = iso()
+                say(f"kat: pod {ident} ({other.get('name')}, ${other.get('cost')}/h) has no guard — "
+                    f"Runpod stops it in {STRAY_LEASE_MIN} min unless its id is in {ALLOW_FILE}")
+                notify(f"Unguarded pod {ident} stops in {STRAY_LEASE_MIN} min.")
+    save(state)
+
+
+def idle() -> int:
+    lock = hold(wait_seconds=0)
+    if not lock:
+        say("kat: busy — a wake or sleep is in progress")
+        return 0
+    state = load()
+    guard_account(state)
+    pod_id = state.get("pod")
+    mine = state.setdefault("mine", [])
+    for other in pods():
+        if other.get("name") == POD_NAME and other["id"] in mine and other["id"] != pod_id \
+                and other.get("status") not in LIVE:
+            terminate(other["id"])
+            say(f"kat: removed empty shell {other['id']}")
+    if not pod_id:
+        say("kat: asleep, nothing billed")
+        return 0
+    entry = pod(pod_id)
+    if not entry or entry.get("status") not in LIVE:
+        ended = min(time.time(), stop_at(entry) or time.time()) if entry else time.time()
+        release(state, "stopped by its Runpod lease" if entry and entry.get("status") == "EXITED" else "pod gone", ended)
+        return 0
+    moment = time.time()
+    expires = probe(entry)
+    if expires is None:
+        if moment - state.get("awake_since", moment) < BOOT_GRACE_MIN * 60:
+            renew(pod_id)
+            say("kat: booting, lease renewed")
+            return 0
+    elif expires and expires != state.get("exp"):
+        state.update(exp=expires, last_activity=moment)
+        save(state)
+    idle_minutes = (moment - state.get("last_activity", state.get("awake_since", moment))) / 60
+    if idle_minutes >= IDLE_MIN:
+        release(state, f"{idle_minutes:.0f} min idle")
+        return 0
+    until = entry.get("stopAt")
+    if (stop_at(entry) or 0) < moment + LEASE_MIN * 30:
+        until = iso(now() + timedelta(minutes=LEASE_MIN))
+        renew(pod_id)
+    say(f"kat: awake, idle {idle_minutes:.0f}/{IDLE_MIN} min, lease to {until}")
+    return 0
+
+
+def status() -> int:
+    state = load()
+    pod_id = state.get("pod")
+    entry = pod(pod_id) if pod_id else None
+    if entry and entry.get("status") in LIVE:
+        up = (time.time() - state.get("awake_since", time.time())) / 60
+        idle_minutes = (time.time() - state.get("last_activity", time.time())) / 60
+        show(f"pod   : AWAKE {entry['id']} {(entry.get('gpu') or {}).get('id')} @ {entry.get('dataCenterId')} "
+            f"${entry.get('cost')}/h, up {up:.0f} min, idle {idle_minutes:.0f}/{IDLE_MIN} min")
+        show(f"lease : Runpod stops it at {entry.get('stopAt')} unless this box renews")
+    else:
+        show("pod   : ASLEEP — no GPU billed, kat up wakes it")
+    show(f"budget: {state.get('day_min', 0):.0f}/{DAILY_MAX_MIN} GPU-min today ({time.strftime('%F')})")
+    if VOL_FILE.exists():
+        volume = json.loads(VOL_FILE.read_text())
+        show(f"model : {volume['kind']} volume {volume['id']}" + (f" in {volume['dc']}" if volume.get("dc") else ""))
+    else:
+        show("model : no volume yet — kat up creates and fills it once")
+    for other in pods():
+        if str(other.get("name", "")).startswith("kat-coder") and not (
+                other["id"] == pod_id and other.get("status") in LIVE):
+            show(f"shell : {other['id']} {other.get('name')} {other.get('status')} — a stopped pod keeps "
+                f"nothing (container disk wiped); terminate it in the console")
+    limits = api("GET", "/v2/account/limits")[1]
+    balance = api("GET", "/v2/billing/balance")[1]
+    show(f"burn  : ${limits['spendRate']['current']}/h across the account now "
+        f"(Runpod limit ${limits['spendRate']['limit']}/h), balance ${balance['balanceAmount']:.2f}")
+    show(f"brain : {'UP' if brain_up() else 'DOWN'} on http://127.0.0.1:{LOCAL_PORT}/v1")
+    return 0
+
+
+def awake_pod() -> dict:
+    state = load()
+    entry = pod(state["pod"]) if state.get("pod") else None
+    if not entry or entry.get("status") != "RUNNING" or not ssh_direct(entry):
+        raise KatError("kat is asleep — kat up first")
+    return entry
+
+
+def fill() -> int:
+    lock = hold()
+    if not lock:
+        say("kat: another wake or sleep is still running")
+        return 1
+    state = load()
+    if state.get("pod"):
+        raise KatError("kat is awake — kat down before kat fill")
+    volume = ensure_volume()
+    entry = create_pod(volume)
+    state.setdefault("mine", []).append(entry["id"])
+    state.update(pod=entry["id"], awake_since=time.time(), last_activity=time.time())
+    save(state)
+    try:
+        entry = wait_ssh(entry["id"])
+        fill_on(entry)
+        state["filled"] = True
+        save(state)
+    finally:
+        release(state, "fill finished")
+    return 0
+
+
+def tunnel() -> int:
+    state = load()
+    entry = pod(state["pod"]) if state.get("pod") else None
+    direct = ssh_direct(entry) if entry and entry.get("status") == "RUNNING" else None
+    if not direct:
+        print("kat: asleep — nothing to tunnel to (kat up restarts this unit)")
+        return 0
+    options = ssh_options(direct)
+    os.execvp(options[0], [
+        *options, "-N", "-o", "ExitOnForwardFailure=yes",
+        "-L", f"127.0.0.1:{LOCAL_PORT}:127.0.0.1:11434", f"root@{direct['host']}"])
+
+
+def main(argv: list[str]) -> int:
+    command = argv[0] if argv else "status"
+    rest = argv[1:]
+    if command == "up":
+        return wake(force="--force" in rest)
+    if command == "down":
+        lock = hold()
+        if not lock:
+            say("kat: another wake or sleep is still running")
+            return 1
+        state = load()
+        if not state.get("pod"):
+            say("kat: already asleep, nothing billed")
+            return 0
+        release(state, "kat down")
+        return 0
+    if command == "idle":
+        return idle()
+    if command == "status":
+        return status()
+    if command == "fill":
+        return fill()
+    if command == "tunnel":
+        return tunnel()
+    if command == "ssh":
+        subprocess.run(ssh_argv(ssh_direct(awake_pod()), " ".join(rest) or "bash -l"), check=False)
+        return 0
+    if command == "logs":
+        print(on_pod(awake_pod(), "tail -n 40 /workspace/ollama.log"), end="")
+        return 0
+    if command == "doctor":
+        status()
+        print(on_pod(awake_pod(), "nvidia-smi --query-gpu=name,memory.used --format=csv,noheader; "
+                                  "OLLAMA_HOST=127.0.0.1:11434 ollama ps; df -h /workspace " + VOL_PATH))
+        return 0
+    print(__doc__.strip())
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KatError as error:
+        print(f"kat: {error}", file=sys.stderr)
+        sys.exit(1)
